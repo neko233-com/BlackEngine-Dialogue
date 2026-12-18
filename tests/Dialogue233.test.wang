@@ -1,0 +1,245 @@
+// Dialogue233 单元测试：DSL 编译、变量、条件分支、选项、插值、错误报告。
+import "../src/Dialogue233.wang" as dlg;
+
+@version("1")
+
+fn Script() -> string {
+    return r##"# 测试剧本
+:: start
+@who 旁白
+@set city "佛山"
+@set gold 10
+@set player 你
+欢迎来到 {city}。
+@go shop
+
+:: shop
+@who 老板
+你好，{player}。
+> 买杯咖啡 -> buy
+> [if gold>=100] 买整套设备 -> rich
+> 什么都不买 -> leave
+
+:: buy
+@add gold -3
+老板递过咖啡。
+@go farewell
+
+:: rich
+@add gold -100
+你搬走了一整套。
+@end
+
+:: farewell
+@who 旁白
+咖啡因开始起效了。
+@end
+
+:: leave
+@who 旁白
+你转身走了。
+@end
+
+:: orphan
+没人能到这里。
+@end
+"##;
+}
+
+fn Compile() -> dlg.Script { return dlg.DlgCompile(Script()); }
+
+@test
+fn version_is_stable() {
+    AssertEq(dlg.Version(), "1.0.0");
+}
+
+@test
+fn compile_builds_nodes_and_reports_orphans() {
+    let sc = Compile();
+    Assert(sc.ok);
+    AssertEq(dlg.DlgErrorCount(sc), 0);
+    AssertEq(sc.start, "start");
+    AssertEq(dlg.DlgNodeCount(sc), 7);
+    let rep = dlg.DlgReport(sc);
+    Assert(rep.IndexOf("unreachable: 1") > 0);
+    Assert(rep.IndexOf("orphan") > 0);
+}
+
+@test
+fn commands_run_before_first_line_and_interp_works() {
+    let r = dlg.DlgNew(Compile(), "");
+    AssertEq(dlg.DlgStatus(r), dlg.StatusReady());
+    AssertEq(dlg.DlgSpeaker(r), "旁白");
+    AssertEq(dlg.DlgLine(r), "欢迎来到 佛山。");
+    AssertEq(dlg.DlgNum(r, "gold"), 10);
+    AssertEq(dlg.DlgStr(r, "city"), "佛山");
+    AssertEq(dlg.DlgNode(r), "start");
+    AssertEq(dlg.DlgNodeVisits(r, "start"), 1);
+}
+
+@test
+fn go_jumps_into_next_node_and_options_open() {
+    let r = dlg.DlgNew(Compile(), "");
+    Assert(dlg.DlgAdvance(r));                     // 穿越 @go 进入 shop 的第一句
+    AssertEq(dlg.DlgNode(r), "shop");
+    AssertEq(dlg.DlgSpeaker(r), "老板");
+    AssertEq(dlg.DlgLine(r), "你好，你。");
+    AssertEq(dlg.DlgOptionCount(r), 0);            // 还有台词，不该提前给选项
+
+    Assert(!dlg.DlgAdvance(r));                    // 台词读完，等选择
+    AssertEq(dlg.DlgStatus(r), dlg.StatusChoose());
+    AssertEq(dlg.DlgOptionCount(r), 2);            // gold=10，买整套被条件挡住
+    let opts = dlg.DlgOptions(r);
+    AssertEq(opts.Len(), 3);
+    AssertEq(opts.Get(0).text, "买杯咖啡");
+    Assert(!opts.Get(0).passive);
+    Assert(opts.Get(1).passive);
+    AssertEq(opts.Get(2).text, "什么都不买");
+    AssertEq(dlg.DlgHistoryCount(r), 2);
+}
+
+@test
+fn choose_applies_effects_and_reaches_end() {
+    let r = dlg.DlgNew(Compile(), "");
+    dlg.DlgAdvance(r);
+    dlg.DlgAdvance(r);
+    Assert(!dlg.DlgChoose(r, 5));                  // 越界不改变状态
+    AssertEq(dlg.DlgStatus(r), dlg.StatusChoose());
+    Assert(dlg.DlgChoose(r, 0));
+    AssertEq(dlg.DlgNode(r), "buy");
+    AssertEq(dlg.DlgNum(r, "gold"), 7);
+    AssertEq(dlg.DlgLine(r), "老板递过咖啡。");
+    Assert(dlg.DlgAdvance(r));
+    AssertEq(dlg.DlgNode(r), "farewell");
+    AssertEq(dlg.DlgLine(r), "咖啡因开始起效了。");
+    Assert(!dlg.DlgAdvance(r));
+    AssertEq(dlg.DlgStatus(r), dlg.StatusDone());
+    AssertEq(dlg.DlgHistoryCount(r), 4);
+    AssertEq(dlg.DlgHistoryAt(r, 0), "start");
+    AssertEq(dlg.DlgHistoryAt(r, 3), "farewell");
+}
+
+@test
+fn gated_option_unlocks_when_purse_is_fat() {
+    let r = dlg.DlgNew(Compile(), "");
+    dlg.DlgSetNum(r, "gold", 500);
+    dlg.DlgAdvance(r);
+    dlg.DlgAdvance(r);
+    AssertEq(dlg.DlgOptionCount(r), 3);
+    Assert(dlg.DlgChoose(r, 1));                   // 解锁后的第二个可见项 = 买整套
+    AssertEq(dlg.DlgNode(r), "rich");
+    AssertEq(dlg.DlgNum(r, "gold"), 400);
+    Assert(!dlg.DlgAdvance(r));
+    AssertEq(dlg.DlgStatus(r), dlg.StatusDone());
+}
+
+@test
+fn missing_variable_keeps_placeholder_and_counts() {
+    let sc = dlg.DlgCompile(r##":: a
+@who x
+你好 {nobody} 先生。
+@end
+"##);
+    Assert(sc.ok);
+    let r = dlg.DlgNew(sc, "");
+    AssertEq(dlg.DlgLine(r), r##"你好 {nobody} 先生。"##);
+    AssertEq(dlg.DlgMissing(r), 1);
+    dlg.DlgSetStr(r, "nobody", "路人");
+    AssertEq(dlg.DlgLine(r), "你好 路人 先生。");
+    AssertEq(dlg.DlgMissing(r), 1);
+}
+
+@test
+fn if_command_branches_on_variables() {
+    let sc = dlg.DlgCompile(r##":: a
+@if hp>=50 -> healthy
+你是残血。
+@end
+:: healthy
+你满血。
+@end
+"##);
+    Assert(sc.ok);
+    let r = dlg.DlgNew(sc, "");
+    AssertEq(dlg.DlgLine(r), "你是残血。");
+
+    dlg.DlgSetNum(r, "hp", 80);
+    Assert(dlg.DlgRestart(r, "a"));
+    AssertEq(dlg.DlgNode(r), "healthy");
+    AssertEq(dlg.DlgLine(r), "你满血。");
+    AssertEq(dlg.DlgNodeVisits(r, "healthy"), 1);
+}
+
+@test
+fn compile_reports_structural_errors() {
+    let dup = dlg.DlgCompile(":: a\n:: a\n");
+    Assert(!dup.ok);
+    Assert(dlg.DlgErrorCount(dup) > 0);
+    Assert(dup.error.IndexOf("duplicate node") >= 0);
+
+    let badgo = dlg.DlgCompile(":: a\n@go nowhere\n");
+    Assert(!badgo.ok);
+    Assert(badgo.error.IndexOf("unknown node") >= 0);
+
+    let badopt = dlg.DlgCompile(":: a\n> 走 -> nowhere\n");
+    Assert(!badopt.ok);
+
+    let loose = dlg.DlgCompile("@who 旁白\n随便一句\n");
+    Assert(!loose.ok);
+    Assert(loose.error.IndexOf("outside any node") >= 0);
+
+    let empty = dlg.DlgCompile("");
+    Assert(!empty.ok);
+    AssertEq(dlg.DlgStatus(dlg.DlgNew(empty, "")), dlg.StatusBroken());
+}
+
+@test
+fn broken_script_runner_surfaces_error() {
+    let sc = dlg.DlgCompile(":: a\n@go nowhere\n");
+    let r = dlg.DlgNew(sc, "");
+    AssertEq(dlg.DlgStatus(r), dlg.StatusBroken());
+    Assert(dlg.DlgError(r).IndexOf("unknown node") >= 0);
+    AssertEq(dlg.DlgLine(r), "");
+}
+
+@test
+fn restart_clears_history_and_missing() {
+    let r = dlg.DlgNew(Compile(), "");
+    dlg.DlgAdvance(r);
+    dlg.DlgAdvance(r);
+    dlg.DlgChoose(r, 1);   // gold=10 时可见项只有「买咖啡」「什么都不买」
+    AssertEq(dlg.DlgNode(r), "leave");
+    Assert(dlg.DlgRestart(r, ""));
+    AssertEq(dlg.DlgNode(r), "start");
+    AssertEq(dlg.DlgHistoryCount(r), 1);
+    AssertEq(dlg.DlgMissing(r), 0);
+    Assert(!dlg.DlgRestart(r, "nowhere"));
+}
+
+@test
+fn helpers_parse_fields_and_numbers() {
+    let f = dlg.Fields("  a  b\tc ");
+    AssertEq(f.Len(), 3);
+    AssertEq(f.Get(0), "a");
+    AssertEq(f.Get(2), "c");
+    Assert(!dlg.ParseNum("").ok);
+    Assert(!dlg.ParseNum("-").ok);
+    Assert(!dlg.ParseNum("1a").ok);
+    Assert(!dlg.ParseNum("1.5").ok);
+    AssertEq(dlg.ParseNum(" -42 ").v, -42);
+    AssertEq(dlg.ParseNum("0").v, 0);
+}
+
+@test
+fn long_ui_line_with_braces_and_quotes_survives() {
+    let sc = dlg.DlgCompile(r##":: a
+@set hero "林"
+@set n 3
+{hero} 说：还有 {n} 关。
+@end
+"##);
+    Assert(sc.ok);
+    let r = dlg.DlgNew(sc, "");
+    AssertEq(dlg.DlgLine(r), "林 说：还有 3 关。");
+    AssertEq(dlg.DlgMissing(r), 0);
+}
