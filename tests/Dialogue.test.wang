@@ -1,5 +1,5 @@
-// Dialogue233 单元测试：DSL 编译、变量、条件分支、选项、插值、错误报告。
-import "../src/Dialogue233.wang" as dlg;
+// Dialogue 单元测试：DSL 编译、变量、条件分支、选项、插值、错误报告。
+import "../src/Dialogue.wang" as dlg;
 
 @version("1")
 

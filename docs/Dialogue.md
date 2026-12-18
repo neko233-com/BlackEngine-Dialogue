@@ -1,6 +1,6 @@
-# Dialogue233 参考
+# Dialogue 参考
 
-`blackengine-dialogue233` 1.0.0 · 单入口 `src/Dialogue233.wang` · 纯 Wang，无外部依赖。
+`blackengine-dialogue233` 1.0.0 · 单入口 `src/Dialogue.wang` · 纯 Wang，无外部依赖。
 
 一句话：**剧本写成文本，编译成节点图，运行时逐行推进**。写手改 `.wang` 里的原始字符串或独立 `.dlg` 文本都能上，不需要美术/程序陪着改。
 
@@ -119,7 +119,7 @@ Choose --Choose(i)--> Ready | Choose | Done
 
 ```powershell
 $wang = "..\BlackEngine\build\toolchain\wang.exe"
-& $wang check src\Dialogue233.wang
+& $wang check src\Dialogue.wang
 & $wang test tests -j 1          # 13 passed
 & $wang run examples\Demo.wang
 ```

@@ -1,4 +1,4 @@
 [package]
-name = "dialogue233"
+name = "dialogue"
 version = "1.0.0"
-entry = "src/Dialogue233.wang"
+entry = "src/Dialogue.wang"

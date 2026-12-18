@@ -1,6 +1,6 @@
 // 最小演示：跑一段带变量、条件选项、分支跳转的剧情，并打印编译报告。
 // 验证路径：wang run examples\Demo.wang   /   wang test tests -j 1
-import "../src/Dialogue233.wang" as dlg;
+import "../src/Dialogue.wang" as dlg;
 
 let STORY = r##"# 面试 - 剧情样例
 :: start

@@ -14,7 +14,7 @@
 ```
 
 ```wang
-import "Dialogue233.wang" as dlg;
+import "Dialogue.wang" as dlg;
 
 let sc = dlg.DlgCompile(STORY);
 if (!sc.ok) { Io.Println(dlg.DlgReport(sc)); return 1; }
@@ -31,7 +31,7 @@ git clone https://github.com/neko233-com/BlackEngine-Dialogue233.git
 ```
 
 ```wang
-import "../BlackEngine-Dialogue233/src/Dialogue233.wang" as dlg;
+import "../BlackEngine-Dialogue233/src/Dialogue.wang" as dlg;
 ```
 
 ## 能力
@@ -46,7 +46,7 @@ import "../BlackEngine-Dialogue233/src/Dialogue233.wang" as dlg;
 | 运行统计 | 节点访问次数、历史节点序列、缺键次数、节点内进度 |
 | 安全网 | 选项全被条件挡住 → `Broken` 报原因；单节点命令链 >10000 → `Broken`，不卡死 |
 
-完整 API 与语义约定见 [`docs/Dialogue233.md`](docs/Dialogue233.md)。
+完整 API 与语义约定见 [`docs/Dialogue.md`](docs/Dialogue.md)。
 
 ## 边界
 
@@ -56,7 +56,7 @@ import "../BlackEngine-Dialogue233/src/Dialogue233.wang" as dlg;
 
 ```powershell
 $wang = "..\BlackEngine\build\toolchain\wang.exe"
-& $wang check src\Dialogue233.wang
+& $wang check src\Dialogue.wang
 & $wang test tests -j 1              # 13 passed
 & $wang run examples\Demo.wang
 ```
