@@ -1,132 +1,94 @@
 # Dialogue 参考
 
-`blackengine-dialogue233` 1.0.0 · 单入口 `src/Dialogue.wang` · 纯 Wang，无外部依赖。
+`blackengine-dialogue` 1.0.0 · 单入口 `src/Dialogue.wang` · 纯 Wang，无外部依赖 · 最新 Wang 规范（类方法 + `Status` 枚举 + List 新方法 + `@Test`）。
 
-一句话：**剧本写成文本，编译成节点图，运行时逐行推进**。写手改 `.wang` 里的原始字符串或独立 `.dlg` 文本都能上，不需要美术/程序陪着改。
-
----
-
-## 1. DSL 语法
-
-一行一条，行首空白与整行 `#` 注释会被忽略。
-
-| 语法 | 含义 |
-| --- | --- |
-| `:: 节点名` | 开始一个节点；首个节点即默认起点；重名报错 |
-| `@who 名字` | 设定当前节点的说话人，对其后的台词生效 |
-| `@set 键 值` | 赋值。`"引号"` 包住 = 字符串，纯数字 = 整数 |
-| `@add 键 数字` | 整数累加（负数即减） |
-| `@sub 键 数字` | 整数累减 |
-| `@if 键 运算符 值 -> 节点` | 条件跳转，运算符 `>= <= == != > <` |
-| `@go 节点` | 节点末尾无条件跳转 |
-| `@end` | 标记节点终止（无选项、无跳转时其实也会终止，写上更清楚） |
-| `> 选项文本 -> 节点` | 选项 |
-| `> [if 键 运算符 值] 选项文本 -> 节点` | 带条件的选项，不满足时**可见但不可选** |
-| 其他非空行 | 台词，支持 `{键}` 插值 |
-
-示例：
-
-```
-:: shop
-@who 老板
-你好，{player}。今天有 {gold} 块预算吧？
-> 买杯咖啡 -> buy
-> [if gold>=100] 买整套设备 -> rich
-> 什么都不买 -> leave
-```
-
-## 2. 插值
-
-- `{键}` 先查字符串表，再查整数表；命中即替换。
-- 查不到时**原样保留**并把 `missing` 计数 +1 —— 开发期一眼能看出缺哪个变量，不会静默变成空字。
-
-## 3. 编译
+## 快速上手
 
 ```wang
+import "../BlackEngine-Dialogue/src/Dialogue.wang" as dlg;
+
 let sc = dlg.DlgCompile(text);
-if (!sc.ok) {
-    Io.Println(dlg.DlgReport(sc));   // 带行号的错误清单
+if (!sc.ok) { Io.Println(sc.Report()); return 1; }
+let r = dlg.DlgNew(sc, "");            // 空 start = 从首个节点开始
+while (true) {
+    if (r.IsReady()) { Io.Println(r.Speaker() + "：" + r.Line()); r.Advance(); continue; }
+    if (r.IsChoose()) { r.Choose(0); continue; }
+    break;
 }
 ```
 
-编译期做且只做**结构**校验：
+规则：无墙钟、无随机、无文件/GPU 访问、无全局可变状态；同一脚本 + 同一变量 = 同一条路径。
 
-- 重复节点名
-- `@go` / `@if` / 选项指向不存在的节点
-- 选项缺少 `-> 目标`
-- `[if ...]` 未闭合或条件无法解析
-- 节点之外的语句
-- `@set/@add/@sub` 缺参数、数字格式非法
-- 空剧本
+## 剧本 DSL
 
-另外 `DlgReport` 会做**可达性分析**，列出没人能跳到的孤儿节点。
-
-## 4. 运行
-
-```wang
-let r = dlg.DlgNew(sc, "");          // "" = 用编译期认定的起点
-dlg.DlgStatus(r);                    // Ready / Choose / Done / Broken
-dlg.DlgSpeaker(r);                   // 当前说话人
-dlg.DlgLine(r);                      // 当前台词（已插值）
-dlg.DlgAdvance(r);                   // 推进一句；false = 该选项或结束了
-dlg.DlgOptions(r);                   // 当前选项（含 passive）
-dlg.DlgChoose(r, 0);                 // 选第 0 个"可见"选项
-```
-
-状态机：
-
-```
-Ready --Advance--> Ready | Choose | Done
-Choose --Choose(i)--> Ready | Choose | Done
-任意 --结构错误--> Broken
-```
-
-要点：
-
-- `DlgOptions` 返回**全部**选项，条件不满足的标 `passive = true`。想置灰就置灰，想隐藏就过滤掉，读的时候自己决定 —— 库不替你猜 UI。
-- `DlgChoose(i)` 的 `i` 是**可见项**的序号（跳过 `passive`），所以"置灰但不隐藏"的 UI 一定要用返回列表里的顺序算下标，别直接用 `DlgOptions` 的下标。
-- 节点边界：台词读完 → 有选项则 `Choose`；无选项但有 `@go` 则自动跳；都没有则 `Done`。目标节点会在同一次调用里进入并推出第一句，调用方不需要"再推一帧"。
-- 一个节点内所有选项都被条件挡住 → `Broken` 并给出原因，不会卡死。
-- `@set/@add/@if` 在每次进入节点时按行序执行；`@if` 命中即跳走，后续行不再执行。
-- 防死循环：单节点命令链超过 10000 次判定为 `Broken`。
-
-## 5. 变量与统计
-
-| 函数 | 说明 |
+| 语法 | 含义 |
 | --- | --- |
-| `DlgSetNum` / `DlgNum` / `DlgHasNum` | 整数变量，未定义读作 `0` |
-| `DlgSetStr` / `DlgStr` | 字符串变量，未定义读作 `""` |
-| `DlgVarCount` | 变量总数 |
-| `DlgNode` / `DlgNodeVisits` | 当前节点 / 某节点被进入次数 |
-| `DlgHistoryCount` / `DlgHistoryAt` | 进入过的节点序列（回放、成就、测试断言都能用） |
-| `DlgMissing` | 插值缺键累计次数 |
-| `DlgLineIndex` / `DlgLineTotal` | 节点内进度 |
-| `DlgRestart(r, start)` | 回起点，清空历史与 `missing`，保留变量表 |
+| `# 注释` | 整行注释；空行忽略 |
+| `:: 节点名` | 开新节点；首个节点为默认起点；重名报错 |
+| `@who 名字` | 之后台词的说话人（按节点保存） |
+| `@set 键 值` | 双引号值存字符串变量（去引号），否则数字存整数表（非数字则按字符串） |
+| `@add 键 数字` / `@sub 键 数字` | 整数变量加减（缺省从 0 起） |
+| `@go 节点` | 当前节点台词/选项处理完后跳转 |
+| `@end` | 显式结束 |
+| `@if 键 运算符 值 -> 节点` | 条件成立时立即跳转；运算符 `>= <= != == > <`；字符串用 `== "文本"` / `!= "文本"` |
+| `> [if 条件] 文本 -> 节点` | 条件选项；不满足时仍列出但 `passive = true`（不可选） |
+| `> 文本 -> 节点` | 无条件选项 |
+| 普通行 | 台词，支持 `{键}` 插值（先查字符串表，再查整数表） |
 
-`DlgRestart` 刻意**保留变量**：二周目继承数值是常态，要清空就自己 `DlgSetNum(r, k, 0)`。
+- 命令（`@set`/`@add`/`@sub`/`@if`）在台词与选项之前按出现顺序执行。
+- `Substr`/下标是字符语义；不是字节。
 
-## 6. 工具函数
+## `Script`
 
-| 函数 | 说明 |
+| 方法 / 字段 | 说明 |
 | --- | --- |
-| `Version()` | `"1.0.0"` |
-| `Fields(s)` | 按空白切词，不产生空项（`Split(" ")` 会产生空串） |
-| `ParseNum(s)` | `ok` + `v`；只接受可选负号 + 十进制，`"1.5"`、`"1a"`、`"-"` 均失败 |
-| `Interp(r, text)` | 单独对任意文本做插值（UI 复用同一套变量） |
-| `DlgReport(sc)` | 人类可读的编译报告 |
+| `ok` / `error` / `errors` | 编译是否成功、首个错误、全部错误（带 `line N:` 前缀） |
+| `start` / `nodes` / `lineTotal` | 默认起点 / 节点表 / 可执行行总数 |
+| `NodeCount()` / `NodeIndex(id)` | 节点数 / 下标（未知 `-1`） |
+| `ErrorCount()` / `ErrorAt(i)` | 错误数 / 第 i 条错误（越界 `""`） |
+| `Unreachable()` | 从 `start` 出发不可达的节点 id 列表（按声明顺序） |
+| `Report()` | 多行文本报告：节点数、行数、错误列表或不可达节点列表 |
 
-## 7. 测试与限制
+`DlgCompile(text)`：编译并做结构校验（重名节点、空节点名、`@go`/选项/`@if` 目标不存在、`@set` 参数数、坏数字、坏条件、未闭合 `[if`、空选项文本、节点外语句、空剧本）。校验失败 `ok = false`。
 
-```powershell
-$wang = "..\BlackEngine\build\toolchain\wang.exe"
-& $wang check src\Dialogue.wang
-& $wang test tests -j 1          # 13 passed
-& $wang run examples\Demo.wang
-```
+## `Runner`
 
-明确不做：
+| 方法 | 说明 |
+| --- | --- |
+| `Status()` | `dlg.Status.Ready / Choose / Done / Broken` |
+| `IsReady()` / `IsChoose()` / `IsDone()` / `IsBroken()` | 状态快捷判断 |
+| `Error()` | Broken 原因（未知跳转 / 选项全被挡 / 命令循环） |
+| `Node()` / `NodeVisits(id)` | 当前节点 / 节点访问次数（未知 `-1`） |
+| `LineIndex()` / `LineTotal()` | 当前行下标 / 当前节点总行数 |
+| `Advance()` | 推进到下一条台词；返回是否仍为 `Ready`（`false` = 需要 `Choose` 或已结束） |
+| `Speaker()` / `Line()` / `LineRaw()` | 当前说话人 / 插值后台词 / 原文台词 |
+| `Interp(text)` | 对任意文本做 `{键}` 插值，缺键保留原文并累加 `Missing()` |
+| `Missing()` | 缺键次数（`Restart` / `RestartFresh` 清零） |
+| `OptionCount()` | 当前可见选项数（仅 `Choose` 状态） |
+| `Options()` | 全部选项（含 passive）的新 `Opt` 拷贝 |
+| `Choose(i)` | 选第 i 个**可见**选项（跳过 passive），成功跳转 |
+| `HistoryCount()` / `HistoryAt(i)` | 进入过的节点序列 |
+| `SetNum(k,v)` / `Num(k)` / `HasNum(k)` | 整数变量（缺省 `0`） |
+| `SetStr(k,v)` / `Str(k)` / `HasStr(k)` | 字符串变量（缺省 `""`） |
+| `VarCount()` | 整数变量 + 字符串变量数量 |
+| `Restart(start)` / `RestartFresh(start)` | 从指定节点（空 = 默认起点）重开；`Fresh` 先清空变量 |
 
-- 不做富文本标记（`[b]`、`<color>`）—— 交给渲染层的局部样式表。
-- 不做语音/立绘绑定 —— 用 `DlgNode` / 台词序号做键，外部表查资源。
-- 不做分支存档合并 —— 变量表是 `Map<string,int64>` + `Map<string,string>`，序列化交给 Save233。
-- 不做正则、不做表达式求值器：条件只有"单变量 vs 常量"六种比较。要复杂逻辑就写 `@go` 到节点里用台词+选项表达，或者外部在 `DlgAdvance` 之间改变量。
+- `DlgNew(sc, start)`：脚本失败直接返回 `Broken`；`start` 未知同样 `Broken`。
+- 进入节点先 `visits += 1`、写入历史，再执行命令，遇到台词或节点边界停下。
+- 节点选项全被条件挡住 → `Broken`，错误 `all options blocked`。
+
+## 工具函数 / 类型
+
+- `Fields(s)`：按空白切词（字符语义）。
+- `ParseNum(s) -> Num { ok, v }`：只接受可选负号 + 十进制数字。
+- `Opt`：`text / target / condKey / condOp / condVal / condStr / condIsStr / taken / passive`。
+- `Version()` 返回 `"1.0.0"`。
+
+## 边界
+
+不做富文本标记、语音/立绘绑定、存档合并、正则与表达式求值器。不做多语言表 —— 文案交给 Locale 库。
+## 深度补充
+
+- 算术命令：`@mul key n`、`@div key n`、`@mod key n`（编译期拒绝坏数字与除/模零字面量；运行期除法零会置 `Broken`）。`@div`/`@mod` 为整数截断语义。
+- `Runner.ChoiceCount()` / `ChoiceAt(i)`：按选择顺序记录选过的选项文本（`Restart` 清零）。
+- `Runner.IsVisited(id)`：`NodeVisits(id) > 0` 便捷判断。

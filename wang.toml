@@ -1,4 +1,4 @@
 [package]
-name = "dialogue"
+name = "blackengine-dialogue"
 version = "1.0.0"
 entry = "src/Dialogue.wang"

@@ -54,69 +54,64 @@ let STORY = r##"# 面试 - 剧情样例
 @end
 "##;
 
-fn Play(r: dlg.Runner, pick: int64) {
+fn PickFirstOpen(opts: List<dlg.Opt>) -> string {
+    for i in 0..opts.Len() {
+        let o = opts.Get(i as int32);
+        if (!o.passive) { return o.text; }
+    }
+    return "(无)";
+}
+
+fn Play(r: dlg.Runner) {
     var guard: int64 = 0;
     while (guard < 64) {
         guard += 1;
-        if (dlg.DlgStatus(r) == dlg.StatusReady()) {
-            let who = dlg.DlgSpeaker(r);
-            let line = dlg.DlgLine(r);
+        if (r.IsReady()) {
+            let who = r.Speaker();
+            let line = r.Line();
             if (who == "") {
                 Io.Println("  " + line);
             } else {
                 Io.Println("  " + who + "：" + line);
             }
-            dlg.DlgAdvance(r);
+            r.Advance();
             continue;
         }
-        if (dlg.DlgStatus(r) == dlg.StatusChoose()) {
-            let opts = dlg.DlgOptions(r);
-            var i: int64 = 0;
-            while (i < opts.Len()) {
+        if (r.IsChoose()) {
+            let opts = r.Options();
+            for i in 0..opts.Len() {
                 let o = opts.Get(i as int32);
                 if (o.passive) {
                     Io.Println("    [锁] " + o.text + "  (条件不满足)");
                 } else {
                     Io.Println("    [" + ToString(i) + "] " + o.text);
                 }
-                i += 1;
             }
-            let first = PickFirstOpen(opts);
-            Io.Println("  -> 选择：" + first);
-            dlg.DlgChoose(r, 0);
+            Io.Println("  -> 选择：" + PickFirstOpen(opts));
+            r.Choose(0);
             continue;
         }
         break;
     }
-    if (dlg.DlgStatus(r) == dlg.StatusDone()) {
+    if (r.IsDone()) {
         Io.Println("  == 剧终 ==");
-    } else if (dlg.DlgStatus(r) == dlg.StatusBroken()) {
-        Io.Println("  !! " + dlg.DlgError(r));
+    } else if (r.IsBroken()) {
+        Io.Println("  !! " + r.Error());
     }
-}
-
-fn PickFirstOpen(opts: List<dlg.Opt>) -> string {
-    var i: int64 = 0;
-    while (i < opts.Len()) {
-        let o = opts.Get(i as int32);
-        if (!o.passive) { return o.text; }
-        i += 1;
-    }
-    return "(无)";
 }
 
 fn main() -> int64 {
     let sc = dlg.DlgCompile(STORY);
-    Io.Println(dlg.DlgReport(sc));
+    Io.Println(sc.Report());
     if (!sc.ok) { return 1; }
     Io.Println("--- 走「买咖啡」线 ---");
-    Play(dlg.DlgNew(sc, ""), 0);
+    Play(dlg.DlgNew(sc, ""));
     Io.Println("--- 走「请假」线 ---");
     let r = dlg.DlgNew(sc, "");
-    dlg.DlgAdvance(r);
-    dlg.DlgAdvance(r);
-    dlg.DlgAdvance(r);
-    dlg.DlgChoose(r, 1);
-    Play(r, 1);
+    r.Advance();
+    r.Advance();
+    r.Advance();
+    r.Choose(1);
+    Play(r);
     return 0;
 }

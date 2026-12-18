@@ -5,11 +5,13 @@
 
 pub fn Version() -> string { return "1.0.0"; }
 
-// 运行状态
-pub fn StatusReady() -> int64 { return 0; }    // 有台词可读
-pub fn StatusChoose() -> int64 { return 1; }   // 等玩家选
-pub fn StatusDone() -> int64 { return 2; }     // 剧本结束
-pub fn StatusBroken() -> int64 { return 3; }   // 编译或跳转错误
+// 运行状态：Ready 有台词可读 / Choose 等玩家选 / Done 剧本结束 / Broken 编译或跳转错误
+pub enum Status {
+    Ready = 0,
+    Choose = 1,
+    Done = 2,
+    Broken = 3,
+}
 
 // ---------------------------------------------------------------------------
 // 数据模型
@@ -27,6 +29,8 @@ pub class Opt {
     condKey: string;
     condOp: string;
     condVal: int64;
+    condStr: string;
+    condIsStr: bool;
     taken: int64;
     passive: bool;   // 仅展示不可选（条件不满足）
 }
@@ -48,57 +52,91 @@ pub class Script {
     nodes: List<Node>;
     start: string;
     lineTotal: int64;
-}
 
-pub class Runner {
-    script: Script;
-    node: Node;
-    idx: int64;
-    nums: Map<string, int64>;
-    strs: Map<string, string>;
-    history: List<string>;
-    status: int64;
-    error: string;
-    missing: int64;
-    waiting: bool;
-}
+    fn NodeIndex(id: string) -> int64 {
+        for i in 0..self.nodes.Len() {
+            if (self.nodes.Get(i as int32).id == id) { return i; }
+        }
+        return -1;
+    }
 
-// ---------------------------------------------------------------------------
-// 编译
-// ---------------------------------------------------------------------------
+    fn NodeCount() -> int64 { return self.nodes.Len(); }
+    fn ErrorCount() -> int64 { return self.errors.Len(); }
 
-pub fn DlgBlank() -> Script {
-    return new Script {
-        ok: false, error: "", errors: List.New(),
-        nodes: List.New(), start: "", lineTotal: 0,
-    };
+    fn ErrorAt(i: int64) -> string {
+        if (i < 0 || i >= self.errors.Len()) { return ""; }
+        return self.errors.Get(i as int32);
+    }
+
+    // 不可达节点列表（按声明顺序）；编译失败或起点缺失时返回空表。
+    fn Unreachable() -> List<string> {
+        let dead: List<string> = List.New();
+        if (!self.ok) { return dead; }
+        let reach: Map<string, bool> = Map.New();
+        self.MarkReach(self.start, reach);
+        for i in 0..self.nodes.Len() {
+            let id = self.nodes.Get(i as int32).id;
+            if (!reach.Has(id)) { dead.Add(id); }
+        }
+        return dead;
+    }
+
+    fn MarkReach(id: string, seen: Map<string, bool>) {
+        if (seen.Has(id)) { return; }
+        let at = self.NodeIndex(id);
+        if (at < 0) { return; }
+        seen.Set(id, true);
+        let nd = self.nodes.Get(at as int32);
+        if (nd.jump != "") { self.MarkReach(nd.jump, seen); }
+        for i in 0..nd.opts.Len() {
+            self.MarkReach(nd.opts.Get(i as int32).target, seen);
+        }
+        for k in 0..nd.lines.Len() {
+            let ln = nd.lines.Get(k as int32);
+            if (ln.who == "@if") {
+                let arrow = ln.text.IndexOf("->");
+                self.MarkReach(ln.text.Substr(arrow + 2, ln.text.Len() - arrow - 2), seen);
+            }
+        }
+    }
+
+    // 校验报告（给编辑器 / CI 用）：节点数、行数、错误列表或不可达节点。
+    fn Report() -> string {
+        var out = "script: " + ToString(self.nodes.Len()) + " nodes, " + ToString(self.lineTotal) + " lines";
+        if (!self.ok) {
+            out = out + "\nerrors: " + ToString(self.errors.Len());
+            for i in 0..self.errors.Len() {
+                if (i >= 20) { break; }
+                out = out + "\n  " + self.errors.Get(i as int32);
+            }
+            return out;
+        }
+        let dead = self.Unreachable();
+        out = out + "\nstart: " + self.start + "\nunreachable: " + ToString(dead.Len());
+        for k in 0..dead.Len() {
+            if (k >= 20) { break; }
+            out = out + "\n  " + dead.Get(k as int32);
+        }
+        return out;
+    }
 }
 
 fn Err(sc: Script, msg: string) {
-    sc.errors.Push(msg);
+    sc.errors.Add(msg);
     if (sc.error == "") { sc.error = msg; }
-}
-
-fn NodeIndex(sc: Script, id: string) -> int64 {
-    var i: int64 = 0;
-    while (i < sc.nodes.Len()) {
-        if (sc.nodes.Get(i as int32).id == id) { return i; }
-        i += 1;
-    }
-    return -1;
-}
-
-pub fn DlgNodeCount(sc: Script) -> int64 { return sc.nodes.Len(); }
-pub fn DlgErrorCount(sc: Script) -> int64 { return sc.errors.Len(); }
-pub fn DlgErrorAt(sc: Script, i: int64) -> string {
-    if (i < 0 || i >= sc.errors.Len()) { return ""; }
-    return sc.errors.Get(i as int32);
 }
 
 fn NewNode(id: string, source: int64) -> Node {
     return new Node {
         id: id, who: "", lines: List.New(), opts: List.New(),
         jump: "", ended: false, visits: 0,
+    };
+}
+
+pub fn DlgBlank() -> Script {
+    return new Script {
+        ok: false, error: "", errors: List.New(),
+        nodes: List.New(), start: "", lineTotal: 0,
     };
 }
 
@@ -110,11 +148,11 @@ fn NewNode(id: string, source: int64) -> Node {
 //   @go 节点          @end                 @if 键 运算符 值 -> 节点
 //   > [if 键 运算符 值] 选项文本 -> 节点
 //   其他非空行 = 台词，按当前 @who 定说话人，支持 {键} 插值
+//   运算符：>= <= != == > <；字符串变量支持 == / != 与双引号字面量。
 pub fn DlgCompile(text: string) -> Script {
     let sc = DlgBlank();
     let raw = text.Split("\n");
-    var cur = -1;
-    var lastIfSource: List<int64> = List.New();
+    var cur: int64 = -1;
     var ln: int64 = 0;
     while (ln < raw.Len()) {
         let src = ln;
@@ -126,13 +164,17 @@ pub fn DlgCompile(text: string) -> Script {
 
         if (t.StartsWith("::")) {
             let id = t.Substr(2, t.Len() - 2).Trim();
-            if (id == "") { Err(sc, "line " + ToString(src + 1) + ": empty node id"); cur = -1; continue; }
-            if (NodeIndex(sc, id) >= 0) {
+            if (id == "") {
+                Err(sc, "line " + ToString(src + 1) + ": empty node id");
+                cur = -1;
+                continue;
+            }
+            if (sc.NodeIndex(id) >= 0) {
                 Err(sc, "line " + ToString(src + 1) + ": duplicate node " + id);
                 cur = -1;
                 continue;
             }
-            sc.nodes.Push(NewNode(id, src));
+            sc.nodes.Add(NewNode(id, src));
             cur = sc.nodes.Len() - 1;
             if (sc.start == "") { sc.start = id; }
             continue;
@@ -150,19 +192,36 @@ pub fn DlgCompile(text: string) -> Script {
         }
         if (t.StartsWith("@set")) {
             let args = Fields(t.Substr(4, t.Len() - 4));
-            if (args.Len() != 2) { Err(sc, "line " + ToString(src + 1) + ": @set needs key and value"); continue; }
-            nd.lines.Push(new Line { who: "@set", text: args.Get(0) + "=" + args.Get(1), source: src });
+            if (args.Len() != 2) {
+                Err(sc, "line " + ToString(src + 1) + ": @set needs key and value");
+                continue;
+            }
+            nd.lines.Add(new Line { who: "@set", text: args.Get(0) + "=" + args.Get(1), source: src });
             continue;
         }
-        if (t.StartsWith("@add") || t.StartsWith("@sub")) {
-            let sub = t.StartsWith("@sub");
+        if (t.StartsWith("@add") || t.StartsWith("@sub") || t.StartsWith("@mul") || t.StartsWith("@div") || t.StartsWith("@mod")) {
+            let kind = t.Substr(0, 4);
             let args = Fields(t.Substr(4, t.Len() - 4));
-            if (args.Len() != 2) { Err(sc, "line " + ToString(src + 1) + ": @add/@sub needs key and amount"); continue; }
+            if (args.Len() != 2) {
+                Err(sc, "line " + ToString(src + 1) + ": " + kind + " needs key and amount");
+                continue;
+            }
             let amt = ParseNum(args.Get(1));
-            if (!amt.ok) { Err(sc, "line " + ToString(src + 1) + ": bad amount " + args.Get(1)); continue; }
+            if (!amt.ok) {
+                Err(sc, "line " + ToString(src + 1) + ": bad amount " + args.Get(1));
+                continue;
+            }
+            if ((kind == "@div" || kind == "@mod") && amt.v == 0) {
+                Err(sc, "line " + ToString(src + 1) + ": " + kind + " by zero");
+                continue;
+            }
             var delta = amt.v;
-            if (sub) { delta = -delta; }
-            nd.lines.Push(new Line { who: "@add", text: args.Get(0) + "=" + ToString(delta), source: src });
+            if (kind == "@sub") { delta = -delta; }
+            var who = "@add";
+            if (kind == "@mul") { who = "@mul"; }
+            if (kind == "@div") { who = "@div"; }
+            if (kind == "@mod") { who = "@mod"; }
+            nd.lines.Add(new Line { who: who, text: args.Get(0) + "=" + ToString(delta), source: src });
             continue;
         }
         if (t.StartsWith("@go")) {
@@ -173,58 +232,96 @@ pub fn DlgCompile(text: string) -> Script {
         if (t.StartsWith("@if")) {
             let rest = t.Substr(3, t.Len() - 3).Trim();
             let arrow = rest.IndexOf("->");
-            if (arrow < 0) { Err(sc, "line " + ToString(src + 1) + ": @if needs -> target"); continue; }
+            if (arrow < 0) {
+                Err(sc, "line " + ToString(src + 1) + ": @if needs -> target");
+                continue;
+            }
             let cond = rest.Substr(0, arrow).Trim();
             let target = rest.Substr(arrow + 2, rest.Len() - arrow - 2).Trim();
-            nd.lines.Push(new Line { who: "@if", text: cond + "->" + target, source: src });
+            if (target == "") {
+                Err(sc, "line " + ToString(src + 1) + ": @if needs target");
+                continue;
+            }
+            let c = SplitCond(cond);
+            if (!c.ok) {
+                Err(sc, "line " + ToString(src + 1) + ": bad condition " + cond);
+                continue;
+            }
+            nd.lines.Add(new Line { who: "@if", text: cond + "->" + target, source: src });
             continue;
         }
         if (t.StartsWith(">")) {
             let rest = t.Substr(1, t.Len() - 1).Trim();
             let arrow = rest.IndexOf("->");
-            if (arrow < 0) { Err(sc, "line " + ToString(src + 1) + ": option needs -> target"); continue; }
+            if (arrow < 0) {
+                Err(sc, "line " + ToString(src + 1) + ": option needs -> target");
+                continue;
+            }
             var label = rest.Substr(0, arrow).Trim();
             let target = rest.Substr(arrow + 2, rest.Len() - arrow - 2).Trim();
-            if (target == "") { Err(sc, "line " + ToString(src + 1) + ": option needs target"); continue; }
+            if (target == "") {
+                Err(sc, "line " + ToString(src + 1) + ": option needs target");
+                continue;
+            }
             let opt = new Opt {
                 text: label, target: target, condKey: "", condOp: "", condVal: 0,
-                taken: 0, passive: false,
+                condStr: "", condIsStr: false, taken: 0, passive: false,
             };
             if (label.StartsWith("[if")) {
                 let close = label.IndexOf("]");
-                if (close < 0) { Err(sc, "line " + ToString(src + 1) + ": unclosed [if ...]"); continue; }
+                if (close < 0) {
+                    Err(sc, "line " + ToString(src + 1) + ": unclosed [if ...]");
+                    continue;
+                }
                 let cond = label.Substr(3, close - 3).Trim();
                 opt.text = label.Substr(close + 1, label.Len() - close - 1).Trim();
                 let c = SplitCond(cond);
-                if (!c.ok) { Err(sc, "line " + ToString(src + 1) + ": bad condition " + cond); continue; }
+                if (!c.ok) {
+                    Err(sc, "line " + ToString(src + 1) + ": bad condition " + cond);
+                    continue;
+                }
                 opt.condKey = c.key;
                 opt.condOp = c.op;
                 opt.condVal = c.n;
+                opt.condStr = c.s;
+                opt.condIsStr = c.isStr;
             }
-            if (opt.text == "") { Err(sc, "line " + ToString(src + 1) + ": empty option text"); continue; }
-            nd.opts.Push(opt);
+            if (opt.text == "") {
+                Err(sc, "line " + ToString(src + 1) + ": empty option text");
+                continue;
+            }
+            nd.opts.Add(opt);
             continue;
         }
 
-        nd.lines.Push(new Line { who: nd.who, text: t, source: src });
+        nd.lines.Add(new Line { who: nd.who, text: t, source: src });
     }
 
     // 结构校验：目标节点必须存在
-    var i: int64 = 0;
-    while (i < sc.nodes.Len()) {
+    for i in 0..sc.nodes.Len() {
         let nd = sc.nodes.Get(i as int32);
-        var total: int64 = nd.lines.Len();
         if (nd.jump != "") {
-            if (NodeIndex(sc, nd.jump) < 0) { Err(sc, "node " + nd.id + ": @go unknown node " + nd.jump); }
+            if (sc.NodeIndex(nd.jump) < 0) {
+                Err(sc, "node " + nd.id + ": @go unknown node " + nd.jump);
+            }
         }
-        var k: int64 = 0;
-        while (k < nd.opts.Len()) {
+        for k in 0..nd.opts.Len() {
             let o = nd.opts.Get(k as int32);
-            if (NodeIndex(sc, o.target) < 0) { Err(sc, "node " + nd.id + ": unknown option target " + o.target); }
-            k += 1;
+            if (sc.NodeIndex(o.target) < 0) {
+                Err(sc, "node " + nd.id + ": unknown option target " + o.target);
+            }
         }
-        sc.lineTotal = sc.lineTotal + total;
-        i += 1;
+        for k in 0..nd.lines.Len() {
+            let lnv = nd.lines.Get(k as int32);
+            if (lnv.who == "@if") {
+                let arrow = lnv.text.IndexOf("->");
+                let target = lnv.text.Substr(arrow + 2, lnv.text.Len() - arrow - 2);
+                if (sc.NodeIndex(target) < 0) {
+                    Err(sc, "node " + nd.id + ": @if unknown node " + target);
+                }
+            }
+        }
+        sc.lineTotal = sc.lineTotal + nd.lines.Len();
     }
     if (sc.nodes.Len() == 0) { Err(sc, "empty script"); }
     sc.ok = sc.errors.Len() == 0;
@@ -246,10 +343,13 @@ pub fn Fields(s: string) -> List<string> {
     let n = s.Len();
     var i: int32 = 0;
     while (i < n) {
-        if (IsSpaceChar(s.Substr(i, 1))) { i += 1; continue; }
+        if (IsSpaceChar(s.Substr(i, 1))) {
+            i += 1;
+            continue;
+        }
         let start = i;
         while (i < n && !IsSpaceChar(s.Substr(i, 1))) { i += 1; }
-        out.Push(s.Substr(start, i - start));
+        out.Add(s.Substr(start, i - start));
     }
     return out;
 }
@@ -258,26 +358,37 @@ pub class Cond {
     ok: bool;
     key: string;
     op: string;
+    isStr: bool;
     n: int64;
+    s: string;
 }
 
 fn SplitCond(s: string) -> Cond {
     let ops = [">=", "<=", "!=", "==", ">", "<"];
-    var i: int32 = 0;
-    while (i < ops.Len()) {
-        let op = ops[i];
+    for i in 0..ops.Len() {
+        let op = ops.Get(i as int32);
         let at = s.IndexOf(op);
         if (at > 0) {
             let key = s.Substr(0, at).Trim();
             let rhs = s.Substr(at + op.Len(), s.Len() - at - op.Len()).Trim();
+            if (key == "") { continue; }
+            let quoted = rhs.Len() >= 2 && rhs.StartsWith("\"") && rhs.EndsWith("\"");
+            if (quoted) {
+                if (op == "==" || op == "!=") {
+                    return new Cond {
+                        ok: true, key: key, op: op, isStr: true, n: 0,
+                        s: rhs.Substr(1, rhs.Len() - 2),
+                    };
+                }
+                continue;
+            }
             let num = ParseNum(rhs);
-            if (key != "" && num.ok) {
-                return new Cond { ok: true, key: key, op: op, n: num.v };
+            if (num.ok) {
+                return new Cond { ok: true, key: key, op: op, isStr: false, n: num.v, s: "" };
             }
         }
-        i += 1;
     }
-    return new Cond { ok: false, key: "", op: "", n: 0 };
+    return new Cond { ok: false, key: "", op: "", isStr: false, n: 0, s: "" };
 }
 
 pub class Num {
@@ -292,7 +403,10 @@ pub fn ParseNum(s: string) -> Num {
     if (n == 0) { return new Num { ok: false, v: 0 }; }
     var i: int32 = 0;
     var neg = false;
-    if (t.Substr(0, 1) == "-") { neg = true; i = 1; }
+    if (t.Substr(0, 1) == "-") {
+        neg = true;
+        i = 1;
+    }
     if (i >= n) { return new Num { ok: false, v: 0 }; }
     let digits = "0123456789";
     var v: int64 = 0;
@@ -310,11 +424,381 @@ pub fn ParseNum(s: string) -> Num {
 // 运行
 // ---------------------------------------------------------------------------
 
+pub class Runner {
+    script: Script;
+    node: Node;
+    idx: int64;
+    nums: Map<string, int64>;
+    strs: Map<string, string>;
+    history: List<string>;
+    choices: List<string>;
+    status: Status;
+    error: string;
+    missing: int64;
+    waiting: bool;
+
+    fn Status() -> Status { return self.status; }
+    fn IsReady() -> bool { return self.status == Status.Ready; }
+    fn IsChoose() -> bool { return self.status == Status.Choose; }
+    fn IsDone() -> bool { return self.status == Status.Done; }
+    fn IsBroken() -> bool { return self.status == Status.Broken; }
+    fn Error() -> string { return self.error; }
+    fn Missing() -> int64 { return self.missing; }
+    fn Node() -> string { return self.node.id; }
+
+    fn NodeVisits(id: string) -> int64 {
+        let at = self.script.NodeIndex(id);
+        if (at < 0) { return -1; }
+        return self.script.nodes.Get(at as int32).visits;
+    }
+
+    fn HistoryCount() -> int64 { return self.history.Len(); }
+
+    fn HistoryAt(i: int64) -> string {
+        if (i < 0 || i >= self.history.Len()) { return ""; }
+        return self.history.Get(i as int32);
+    }
+
+    fn ChoiceCount() -> int64 { return self.choices.Len(); }
+
+    fn ChoiceAt(i: int64) -> string {
+        if (i < 0 || i >= self.choices.Len()) { return ""; }
+        return self.choices.Get(i as int32);
+    }
+
+    fn IsVisited(id: string) -> bool { return self.NodeVisits(id) > 0; }
+
+    fn LineIndex() -> int64 { return self.idx; }
+    fn LineTotal() -> int64 { return self.node.lines.Len(); }
+
+    fn SetNum(key: string, v: int64) { self.nums.Set(key, v); }
+
+    fn Num(key: string) -> int64 {
+        if (!self.nums.Has(key)) { return 0; }
+        return self.nums.Get(key);
+    }
+
+    fn HasNum(key: string) -> bool { return self.nums.Has(key); }
+    fn SetStr(key: string, v: string) { self.strs.Set(key, v); }
+
+    fn Str(key: string) -> string {
+        if (!self.strs.Has(key)) { return ""; }
+        return self.strs.Get(key);
+    }
+
+    fn HasStr(key: string) -> bool { return self.strs.Has(key); }
+    fn VarCount() -> int64 { return self.nums.Len() + self.strs.Len(); }
+
+    fn EnterNode() {
+        self.node.visits = self.node.visits + 1;
+        self.history.Add(self.node.id);
+        self.idx = 0;
+        self.waiting = false;
+        self.RunCommands();
+    }
+
+    // 执行行首的 @set/@add/@if，直到碰到台词或节点边界。
+    fn RunCommands() {
+        var guard: int64 = 0;
+        while (true) {
+            if (guard > 10000) {
+                self.status = Status.Broken;
+                self.error = "command loop in node " + self.node.id;
+                return;
+            }
+            guard += 1;
+            if (self.idx >= self.node.lines.Len()) {
+                self.FinishNode();
+                return;
+            }
+            let ln = self.node.lines.Get(self.idx as int32);
+            if (ln.who == "@set") {
+                self.ApplySet(ln.text);
+                self.idx += 1;
+                continue;
+            }
+            if (ln.who == "@add") {
+                self.ApplyAdd(ln.text);
+                self.idx += 1;
+                continue;
+            }
+            if (ln.who == "@mul" || ln.who == "@div" || ln.who == "@mod") {
+                self.ApplyOp(ln.who, ln.text);
+                self.idx += 1;
+                continue;
+            }
+            if (ln.who == "@if") {
+                let at = ln.text.IndexOf("->");
+                let cond = ln.text.Substr(0, at);
+                let target = ln.text.Substr(at + 2, ln.text.Len() - at - 2);
+                self.idx += 1;
+                if (self.EvalCond(cond)) {
+                    self.Jump(target);
+                    return;
+                }
+                continue;
+            }
+            self.status = Status.Ready;
+            self.waiting = true;
+            return;
+        }
+    }
+
+    fn ApplySet(text: string) {
+        let eq = text.IndexOf("=");
+        let key = text.Substr(0, eq);
+        let v = text.Substr(eq + 1, text.Len() - eq - 1);
+        if (v.Len() >= 2 && v.StartsWith("\"") && v.EndsWith("\"")) {
+            self.strs.Set(key, v.Substr(1, v.Len() - 2));
+            return;
+        }
+        let num = ParseNum(v);
+        if (num.ok) {
+            self.nums.Set(key, num.v);
+        } else {
+            self.strs.Set(key, v);
+        }
+    }
+
+    fn ApplyAdd(text: string) {
+        let eq = text.IndexOf("=");
+        let key = text.Substr(0, eq);
+        let delta = ParseNum(text.Substr(eq + 1, text.Len() - eq - 1));
+        if (!delta.ok) { return; }
+        self.nums.Set(key, self.Num(key) + delta.v);
+    }
+
+    fn ApplyOp(op: string, text: string) {
+        let eq = text.IndexOf("=");
+        let key = text.Substr(0, eq);
+        let rhs = ParseNum(text.Substr(eq + 1, text.Len() - eq - 1));
+        if (!rhs.ok) { return; }
+        let cur = self.Num(key);
+        if (op == "@mul") {
+            self.nums.Set(key, cur * rhs.v);
+            return;
+        }
+        if (rhs.v == 0) {
+            self.status = Status.Broken;
+            self.error = "division by zero on variable " + key;
+            return;
+        }
+        if (op == "@div") {
+            self.nums.Set(key, cur / rhs.v);
+            return;
+        }
+        self.nums.Set(key, cur % rhs.v);
+    }
+
+    fn EvalCond(cond: string) -> bool {
+        let c = SplitCond(cond);
+        if (!c.ok) { return false; }
+        return self.EvalParsed(c.key, c.op, c.isStr, c.n, c.s);
+    }
+
+    fn EvalParsed(key: string, op: string, isStr: bool, n: int64, s: string) -> bool {
+        if (isStr) {
+            let have = self.Str(key);
+            if (op == "==") { return have == s; }
+            if (op == "!=") { return have != s; }
+            return false;
+        }
+        let have = self.Num(key);
+        if (op == ">=") { return have >= n; }
+        if (op == "<=") { return have <= n; }
+        if (op == "==") { return have == n; }
+        if (op == "!=") { return have != n; }
+        if (op == ">") { return have > n; }
+        if (op == "<") { return have < n; }
+        return false;
+    }
+
+    fn Jump(id: string) {
+        let at = self.script.NodeIndex(id);
+        if (at < 0) {
+            self.status = Status.Broken;
+            self.error = "jump to unknown node " + id;
+            self.waiting = false;
+            return;
+        }
+        self.node = self.script.nodes.Get(at as int32);
+        self.EnterNode();
+    }
+
+    fn FinishNode() {
+        self.waiting = false;
+        if (self.node.opts.Len() > 0) {
+            var visible: int64 = 0;
+            for i in 0..self.node.opts.Len() {
+                if (self.OptOpen(self.node.opts.Get(i as int32))) { visible += 1; }
+            }
+            if (visible == 0) {
+                self.status = Status.Broken;
+                self.error = "node " + self.node.id + ": all options blocked";
+                return;
+            }
+            self.status = Status.Choose;
+            return;
+        }
+        if (self.node.jump != "") {
+            self.Jump(self.node.jump);
+            return;
+        }
+        self.status = Status.Done;
+    }
+
+    fn OptOpen(o: Opt) -> bool {
+        if (o.condKey == "") { return true; }
+        return self.EvalParsed(o.condKey, o.condOp, o.condIsStr, o.condVal, o.condStr);
+    }
+
+    // 推进到下一条台词；返回 false 表示需要 Choose 或已结束。
+    fn Advance() -> bool {
+        if (self.status != Status.Ready || !self.waiting) { return false; }
+        self.idx += 1;
+        self.RunCommands();
+        return self.status == Status.Ready;
+    }
+
+    fn Speaker() -> string {
+        if (self.status != Status.Ready || !self.waiting) { return ""; }
+        if (self.idx >= self.node.lines.Len()) { return ""; }
+        return self.node.lines.Get(self.idx as int32).who;
+    }
+
+    // 当前台词，已做 {键} 插值。
+    fn Line() -> string {
+        if (self.status != Status.Ready || !self.waiting) { return ""; }
+        if (self.idx >= self.node.lines.Len()) { return ""; }
+        return self.Interp(self.node.lines.Get(self.idx as int32).text);
+    }
+
+    fn LineRaw() -> string {
+        if (self.status != Status.Ready || self.idx >= self.node.lines.Len()) { return ""; }
+        return self.node.lines.Get(self.idx as int32).text;
+    }
+
+    // {键} 替换为变量值；查不到原样保留并累加 missing（开发期可见，不会静默吞字）。
+    fn Interp(text: string) -> string {
+        let lb = r#"{"#;
+        if (text.IndexOf(lb) < 0) { return text; }
+        let n = text.Len();
+        var out = "";
+        var seg: int32 = 0;
+        var i: int32 = 0;
+        while (i < n) {
+            if (text.Substr(i, 1) == lb) {
+                var j = i + 1;
+                var found: int32 = -1;
+                while (j < n) {
+                    if (text.Substr(j, 1) == "}") {
+                        found = j;
+                        break;
+                    }
+                    j += 1;
+                }
+                if (found > i + 1) {
+                    let key = text.Substr(i + 1, found - i - 1);
+                    var value = "";
+                    var known = false;
+                    if (key.IndexOf(lb) < 0) {
+                        if (self.strs.Has(key)) {
+                            value = self.strs.Get(key);
+                            known = true;
+                        } else if (self.nums.Has(key)) {
+                            value = ToString(self.nums.Get(key));
+                            known = true;
+                        }
+                    }
+                    if (known) {
+                        out = out + text.Substr(seg, i - seg) + value;
+                        seg = found + 1;
+                        i = found + 1;
+                        continue;
+                    }
+                }
+                self.missing = self.missing + 1;
+            }
+            i += 1;
+        }
+        out = out + text.Substr(seg, n - seg);
+        return out;
+    }
+
+    fn OptionCount() -> int64 {
+        if (self.status != Status.Choose) { return 0; }
+        var n: int64 = 0;
+        for i in 0..self.node.opts.Len() {
+            if (self.OptOpen(self.node.opts.Get(i as int32))) { n += 1; }
+        }
+        return n;
+    }
+
+    // 全部选项（含条件不满足的，passive = true），供 UI 显示但置灰。
+    fn Options() -> List<Opt> {
+        let out: List<Opt> = List.New();
+        if (self.status != Status.Choose) { return out; }
+        for i in 0..self.node.opts.Len() {
+            let src = self.node.opts.Get(i as int32);
+            let open = self.OptOpen(src);
+            out.Add(new Opt {
+                text: src.text, target: src.target,
+                condKey: src.condKey, condOp: src.condOp, condVal: src.condVal,
+                condStr: src.condStr, condIsStr: src.condIsStr,
+                taken: src.taken, passive: !open,
+            });
+        }
+        return out;
+    }
+
+    // 选第 i 个"可见"选项（跳过 passive），i 从 0 起。
+    fn Choose(i: int64) -> bool {
+        if (self.status != Status.Choose) { return false; }
+        var seen: int64 = 0;
+        for k in 0..self.node.opts.Len() {
+            let o = self.node.opts.Get(k as int32);
+            if (!self.OptOpen(o)) { continue; }
+            if (seen == i) {
+                o.taken = o.taken + 1;
+                self.choices.Add(o.text);
+                self.Jump(o.target);
+                return true;
+            }
+            seen += 1;
+        }
+        return false;
+    }
+
+    // 从指定节点重新开始；变量保留，可用来做"回到某段"。
+    fn Restart(start: string) -> bool {
+        if (!self.script.ok) { return false; }
+        var id = start;
+        if (id == "") { id = self.script.start; }
+        let at = self.script.NodeIndex(id);
+        if (at < 0) { return false; }
+        self.idx = 0;
+        self.history.Clear();
+        self.choices.Clear();
+        self.error = "";
+        self.missing = 0;
+        self.node = self.script.nodes.Get(at as int32);
+        self.EnterNode();
+        return true;
+    }
+
+    // 清空变量后从指定节点重新开始（新开一局）。
+    fn RestartFresh(start: string) -> bool {
+        self.nums.Clear();
+        self.strs.Clear();
+        return self.Restart(start);
+    }
+}
+
 pub fn DlgNew(sc: Script, start: string) -> Runner {
     let r = new Runner {
         script: sc, node: NewNode("", 0), idx: 0,
         nums: Map.New(), strs: Map.New(),
-        history: List.New(), status: StatusBroken(), error: "", missing: 0, waiting: false,
+        history: List.New(), choices: List.New(), status: Status.Broken, error: "", missing: 0, waiting: false,
     };
     if (!sc.ok) {
         r.error = sc.error;
@@ -322,370 +806,12 @@ pub fn DlgNew(sc: Script, start: string) -> Runner {
     }
     var id = start;
     if (id == "") { id = sc.start; }
-    let at = NodeIndex(sc, id);
+    let at = sc.NodeIndex(id);
     if (at < 0) {
         r.error = "unknown start node " + id;
         return r;
     }
     r.node = sc.nodes.Get(at as int32);
-    EnterNode(r);
+    r.EnterNode();
     return r;
 }
-
-pub fn DlgStatus(r: Runner) -> int64 { return r.status; }
-pub fn DlgError(r: Runner) -> string { return r.error; }
-pub fn DlgMissing(r: Runner) -> int64 { return r.missing; }
-pub fn DlgNode(r: Runner) -> string { return r.node.id; }
-pub fn DlgNodeVisits(r: Runner, id: string) -> int64 {
-    let at = NodeIndex(r.script, id);
-    if (at < 0) { return -1; }
-    return r.script.nodes.Get(at as int32).visits;
-}
-pub fn DlgHistoryCount(r: Runner) -> int64 { return r.history.Len(); }
-pub fn DlgHistoryAt(r: Runner, i: int64) -> string {
-    if (i < 0 || i >= r.history.Len()) { return ""; }
-    return r.history.Get(i as int32);
-}
-pub fn DlgLineIndex(r: Runner) -> int64 { return r.idx; }
-pub fn DlgLineTotal(r: Runner) -> int64 { return r.node.lines.Len(); }
-
-pub fn DlgSetNum(r: Runner, key: string, v: int64) { r.nums.Set(key, v); }
-pub fn DlgNum(r: Runner, key: string) -> int64 {
-    if (!r.nums.Has(key)) { return 0; }
-    return r.nums.Get(key);
-}
-pub fn DlgHasNum(r: Runner, key: string) -> bool { return r.nums.Has(key); }
-pub fn DlgSetStr(r: Runner, key: string, v: string) { r.strs.Set(key, v); }
-pub fn DlgStr(r: Runner, key: string) -> string {
-    if (!r.strs.Has(key)) { return ""; }
-    return r.strs.Get(key);
-}
-pub fn DlgVarCount(r: Runner) -> int64 { return r.nums.Len() + r.strs.Len(); }
-
-fn EnterNode(r: Runner) {
-    r.node.visits = r.node.visits + 1;
-    r.history.Push(r.node.id);
-    r.idx = 0;
-    r.waiting = false;
-    RunCommands(r);
-}
-
-// 执行行首的 @set/@add/@if，直到碰到台词或节点边界。
-fn RunCommands(r: Runner) {
-    var guard: int64 = 0;
-    while (true) {
-        if (guard > 10000) {
-            r.status = StatusBroken();
-            r.error = "command loop in node " + r.node.id;
-            return;
-        }
-        guard += 1;
-        if (r.idx >= r.node.lines.Len()) {
-            FinishNode(r);
-            return;
-        }
-        let ln = r.node.lines.Get(r.idx as int32);
-        if (ln.who == "@set") {
-            ApplySet(r, ln.text);
-            r.idx += 1;
-            continue;
-        }
-        if (ln.who == "@add") {
-            ApplyAdd(r, ln.text);
-            r.idx += 1;
-            continue;
-        }
-        if (ln.who == "@if") {
-            let at = ln.text.IndexOf("->");
-            let cond = ln.text.Substr(0, at);
-            let target = ln.text.Substr(at + 2, ln.text.Len() - at - 2);
-            r.idx += 1;
-            if (EvalCond(r, cond)) {
-                Jump(r, target);
-                return;
-            }
-            continue;
-        }
-        r.status = StatusReady();
-        r.waiting = true;
-        return;
-    }
-}
-
-fn ApplySet(r: Runner, text: string) {
-    let eq = text.IndexOf("=");
-    let key = text.Substr(0, eq);
-    var v = text.Substr(eq + 1, text.Len() - eq - 1);
-    if (v.Len() >= 2 && v.StartsWith("\"") && v.EndsWith("\"")) {
-        r.strs.Set(key, v.Substr(1, v.Len() - 2));
-        return;
-    }
-    let num = ParseNum(v);
-    if (num.ok) {
-        r.nums.Set(key, num.v);
-    } else {
-        r.strs.Set(key, v);
-    }
-}
-
-fn ApplyAdd(r: Runner, text: string) {
-    let eq = text.IndexOf("=");
-    let key = text.Substr(0, eq);
-    let delta = ParseNum(text.Substr(eq + 1, text.Len() - eq - 1));
-    if (!delta.ok) { return; }
-    r.nums.Set(key, DlgNum(r, key) + delta.v);
-}
-
-fn EvalCond(r: Runner, cond: string) -> bool {
-    let c = SplitCond(cond);
-    if (!c.ok) { return false; }
-    let have = DlgNum(r, c.key);
-    if (c.op == ">=") { return have >= c.n; }
-    if (c.op == "<=") { return have <= c.n; }
-    if (c.op == "==") { return have == c.n; }
-    if (c.op == "!=") { return have != c.n; }
-    if (c.op == ">") { return have > c.n; }
-    if (c.op == "<") { return have < c.n; }
-    return false;
-}
-
-fn Jump(r: Runner, id: string) {
-    let at = NodeIndex(r.script, id);
-    if (at < 0) {
-        r.status = StatusBroken();
-        r.error = "jump to unknown node " + id;
-        r.waiting = false;
-        return;
-    }
-    r.node = r.script.nodes.Get(at as int32);
-    EnterNode(r);
-}
-
-fn FinishNode(r: Runner) {
-    r.waiting = false;
-    if (r.node.opts.Len() > 0) {
-        var visible: int64 = 0;
-        var i: int64 = 0;
-        while (i < r.node.opts.Len()) {
-            if (OptOpen(r, r.node.opts.Get(i as int32))) { visible += 1; }
-            i += 1;
-        }
-        if (visible == 0) {
-            r.status = StatusBroken();
-            r.error = "node " + r.node.id + ": all options blocked";
-            return;
-        }
-        r.status = StatusChoose();
-        return;
-    }
-    if (r.node.jump != "") {
-        Jump(r, r.node.jump);
-        return;
-    }
-    r.status = StatusDone();
-}
-
-fn OptOpen(r: Runner, o: Opt) -> bool {
-    if (o.condKey == "") { return true; }
-    let have = DlgNum(r, o.condKey);
-    if (o.condOp == ">=") { return have >= o.condVal; }
-    if (o.condOp == "<=") { return have <= o.condVal; }
-    if (o.condOp == "==") { return have == o.condVal; }
-    if (o.condOp == "!=") { return have != o.condVal; }
-    if (o.condOp == ">") { return have > o.condVal; }
-    if (o.condOp == "<") { return have < o.condVal; }
-    return false;
-}
-
-// 推进到下一条台词；返回 false 表示需要 DlgChoose 或已结束。
-pub fn DlgAdvance(r: Runner) -> bool {
-    if (r.status != StatusReady() || !r.waiting) { return false; }
-    r.idx += 1;
-    RunCommands(r);
-    return r.status == StatusReady();
-}
-
-pub fn DlgSpeaker(r: Runner) -> string {
-    if (r.status != StatusReady()) { return ""; }
-    if (!r.waiting) { return ""; }
-    if (r.idx >= r.node.lines.Len()) { return ""; }
-    return r.node.lines.Get(r.idx as int32).who;
-}
-
-// 当前台词，已做 {键} 插值。
-pub fn DlgLine(r: Runner) -> string {
-    if (r.status != StatusReady() || !r.waiting) { return ""; }
-    if (r.idx >= r.node.lines.Len()) { return ""; }
-    return Interp(r, r.node.lines.Get(r.idx as int32).text);
-}
-
-pub fn DlgLineRaw(r: Runner) -> string {
-    if (r.status != StatusReady() || r.idx >= r.node.lines.Len()) { return ""; }
-    return r.node.lines.Get(r.idx as int32).text;
-}
-
-// {键} 替换为变量值；查不到原样保留并累加 missing（开发期可见，不会静默吞字）。
-pub fn Interp(r: Runner, text: string) -> string {
-    let lb = r#"{"#;
-    if (text.IndexOf(lb) < 0) { return text; }
-    let n = text.Len();
-    var out = "";
-    var seg: int32 = 0;
-    var i: int32 = 0;
-    while (i < n) {
-        if (text.Substr(i, 1) == lb) {
-            var j = i + 1;
-            var found: int32 = -1;
-            while (j < n) {
-                if (text.Substr(j, 1) == "}") { found = j; break; }
-                j += 1;
-            }
-            if (found > i + 1) {
-                let key = text.Substr(i + 1, found - i - 1);
-                var value = "";
-                var known = false;
-                if (key.IndexOf(lb) < 0) {
-                    if (r.strs.Has(key)) {
-                        value = r.strs.Get(key);
-                        known = true;
-                    } else if (r.nums.Has(key)) {
-                        value = ToString(r.nums.Get(key));
-                        known = true;
-                    }
-                }
-                if (known) {
-                    out = out + text.Substr(seg, i - seg) + value;
-                    seg = found + 1;
-                    i = found + 1;
-                    continue;
-                }
-            }
-            r.missing = r.missing + 1;
-        }
-        i += 1;
-    }
-    out = out + text.Substr(seg, n - seg);
-    return out;
-}
-
-pub fn DlgOptionCount(r: Runner) -> int64 {
-    if (r.status != StatusChoose()) { return 0; }
-    var n: int64 = 0;
-    var i: int64 = 0;
-    while (i < r.node.opts.Len()) {
-        if (OptOpen(r, r.node.opts.Get(i as int32))) { n += 1; }
-        i += 1;
-    }
-    return n;
-}
-
-// 全部选项（含条件不满足的，passive = true），供 UI 显示但置灰。
-pub fn DlgOptions(r: Runner) -> List<Opt> {
-    let out: List<Opt> = List.New();
-    if (r.status != StatusChoose()) { return out; }
-    var i: int64 = 0;
-    while (i < r.node.opts.Len()) {
-        let src = r.node.opts.Get(i as int32);
-        let open = OptOpen(r, src);
-        out.Push(new Opt {
-            text: src.text, target: src.target,
-            condKey: src.condKey, condOp: src.condOp, condVal: src.condVal,
-            taken: src.taken, passive: !open,
-        });
-        i += 1;
-    }
-    return out;
-}
-
-// 选第 i 个"可见"选项（跳过 passive），i 从 0 起。
-pub fn DlgChoose(r: Runner, i: int64) -> bool {
-    if (r.status != StatusChoose()) { return false; }
-    var seen: int64 = 0;
-    var k: int64 = 0;
-    while (k < r.node.opts.Len()) {
-        let o = r.node.opts.Get(k as int32);
-        if (!OptOpen(r, o)) { k += 1; continue; }
-        if (seen == i) {
-            o.taken = o.taken + 1;
-            Jump(r, o.target);
-            return true;
-        }
-        seen += 1;
-        k += 1;
-    }
-    return false;
-}
-
-pub fn DlgRestart(r: Runner, start: string) -> bool {
-    if (!r.script.ok) { return false; }
-    var id = start;
-    if (id == "") { id = r.script.start; }
-    let at = NodeIndex(r.script, id);
-    if (at < 0) { return false; }
-    r.idx = 0;
-    r.history.Clear();
-    r.error = "";
-    r.missing = 0;
-    r.node = r.script.nodes.Get(at as int32);
-    EnterNode(r);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// 校验报告（给编辑器 / CI 用）
-// ---------------------------------------------------------------------------
-
-pub fn DlgReport(sc: Script) -> string {
-    var out = "script: " + ToString(sc.nodes.Len()) + " nodes, " + ToString(sc.lineTotal) + " lines";
-    if (!sc.ok) {
-        out = out + "\nerrors: " + ToString(sc.errors.Len());
-        var i: int64 = 0;
-        while (i < sc.errors.Len() && i < 20) {
-            out = out + "\n  " + sc.errors.Get(i as int32);
-            i += 1;
-        }
-        return out;
-    }
-    // 找不可达节点
-    let reach: Map<string, bool> = Map.New();
-    MarkReach(sc, sc.start, reach);
-    var dead: List<string> = List.New();
-    var i: int64 = 0;
-    while (i < sc.nodes.Len()) {
-        let id = sc.nodes.Get(i as int32).id;
-        if (!reach.Has(id)) { dead.Push(id); }
-        i += 1;
-    }
-    out = out + "\nstart: " + sc.start + "\nunreachable: " + ToString(dead.Len());
-    var k: int64 = 0;
-    while (k < dead.Len() && k < 20) {
-        out = out + "\n  " + dead.Get(k as int32);
-        k += 1;
-    }
-    return out;
-}
-
-fn MarkReach(sc: Script, id: string, seen: Map<string, bool>) {
-    if (seen.Has(id)) { return; }
-    let at = NodeIndex(sc, id);
-    if (at < 0) { return; }
-    seen.Set(id, true);
-    let nd = sc.nodes.Get(at as int32);
-    if (nd.jump != "") { MarkReach(sc, nd.jump, seen); }
-    var i: int64 = 0;
-    while (i < nd.opts.Len()) {
-        MarkReach(sc, nd.opts.Get(i as int32).target, seen);
-        i += 1;
-    }
-    var k: int64 = 0;
-    while (k < nd.lines.Len()) {
-        let ln = nd.lines.Get(k as int32);
-        if (ln.who == "@if") {
-            let arrow = ln.text.IndexOf("->");
-            MarkReach(sc, ln.text.Substr(arrow + 2, ln.text.Len() - arrow - 2), seen);
-        }
-        k += 1;
-    }
-}
-
-
